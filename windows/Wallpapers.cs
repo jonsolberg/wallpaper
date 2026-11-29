@@ -838,8 +838,8 @@ namespace JonSolberg.Wallpapers
                 showOn.DropDownItems.Add(Radio(opt[1], (s.target ?? "desktop") == tkey, () => {
                     if ((s.target ?? "desktop") == tkey) return;
                     Set(() => s.target = tkey);
-                    var cur = Find(s.current);
-                    if (cur != null) Apply(cur, false);    // show the current wallpaper in its new place straight away
+                    var now = Find(s.current);
+                    if (now != null) Apply(now, false);    // show the current wallpaper in its new place straight away
                 }));
             }
             showOn.DropDownItems.Add(new ToolStripSeparator());
