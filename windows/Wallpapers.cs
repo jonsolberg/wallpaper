@@ -2,7 +2,7 @@
  * Wallpapers from jonsolberg.se – a tray app for Windows.
  * Copyright (C) 2026 Jon Solberg. Licensed under the GNU GPL v3 (see LICENSE).
  *
- * Sits in the notification area, changes the desktop picture on a schedule and picks the picture size
+ * Sits in the notification area, changes the desktop and/or lock screen picture on a schedule and picks the picture size
  * that fits the screen. Click the icon for the menu; double-click it for the next wallpaper.
  * The first run installs it for the current user (Programs folder, Start menu, Settings › Apps); --portable skips that.
  * Build: see build.sh (Mono mcs) – the result is a single .exe for .NET Framework 4.x, which every Windows 10/11 has.
@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Wallpapers from jonsolberg.se")]
 [assembly: AssemblyProduct("Wallpapers")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Jon Solberg – GNU GPL v3")]
-[assembly: AssemblyVersion("1.11.0.0")]
-[assembly: AssemblyFileVersion("1.11.0.0")]
+[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyFileVersion("1.12.0.0")]
 
 namespace JonSolberg.Wallpapers
 {
@@ -43,6 +43,7 @@ namespace JonSolberg.Wallpapers
         public bool favOnly { get; set; }
         public string size { get; set; }        // auto or e.g. 2560x1600
         public bool notify { get; set; }
+        public string target { get; set; }      // where the wallpaper goes: desktop, lock or both
         public string current { get; set; }
         public long lastChange { get; set; }
         public long baseline { get; set; }      // wallpapers published after this are "new"
@@ -56,7 +57,7 @@ namespace JonSolberg.Wallpapers
 
         public Settings()
         {
-            mode = "daily"; hours = 3; hour = 7; weekday = 0; order = "random"; newFirst = true; size = "auto"; notify = true;
+            mode = "daily"; hours = 3; hour = 7; weekday = 0; order = "random"; newFirst = true; size = "auto"; notify = true; target = "desktop";
             current = ""; favs = new List<string>(); hidden = new List<string>(); done = new List<string>();
             ever = new List<string>(); history = new List<string>();
         }
@@ -100,7 +101,7 @@ namespace JonSolberg.Wallpapers
 
     public class App : ApplicationContext
     {
-        public const string Version = "1.11";
+        public const string Version = "1.12";
         public const string Base = "https://jonsolberg.se:8080";
         const string Kofi = "https://ko-fi.com/jonsolberg";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "jonsolberg-wallpapers";
@@ -394,13 +395,55 @@ namespace JonSolberg.Wallpapers
                 throw new Exception("Windows didn’t accept the picture");
         }
 
+        // The lock screen picture is set through the Windows Runtime LockScreen API, reached by reflection so the
+        // .exe still builds and runs as a plain .NET Framework program. Windows' lock screen must be set to "Picture".
+        static void SetLockScreen(string path)
+        {
+            try
+            {
+                Type sfType = Type.GetType("Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime", true);
+                Type lsType = Type.GetType("Windows.System.UserProfile.LockScreen, Windows.System.UserProfile, ContentType=WindowsRuntime", true);
+                Type ext = Assembly.Load("System.Runtime.WindowsRuntime, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+                    .GetType("System.WindowsRuntimeSystemExtensions", true);
+                var asTasks = ext.GetMethods().Where(m => m.Name == "AsTask" && m.GetParameters().Length == 1).ToList();
+                MethodInfo asTaskOp = asTasks.First(m => m.GetParameters()[0].ParameterType.Name == "IAsyncOperation`1").MakeGenericMethod(sfType);
+                MethodInfo asTaskAct = asTasks.First(m => m.GetParameters()[0].ParameterType.Name == "IAsyncAction");
+
+                object op = sfType.GetMethod("GetFileFromPathAsync").Invoke(null, new object[] { path });
+                var t1 = (System.Threading.Tasks.Task)asTaskOp.Invoke(null, new[] { op });
+                if (!t1.Wait(30000)) throw new Exception("timed out opening the picture");
+                object file = t1.GetType().GetProperty("Result").GetValue(t1, null);
+
+                object act = lsType.GetMethod("SetImageFileAsync").Invoke(null, new[] { file });
+                var t2 = (System.Threading.Tasks.Task)asTaskAct.Invoke(null, new[] { act });
+                if (!t2.Wait(30000)) throw new Exception("timed out setting the lock screen");
+            }
+            catch (Exception e)
+            {
+                while ((e is TargetInvocationException || e is AggregateException) && e.InnerException != null) e = e.InnerException;
+                throw new Exception("Couldn’t set the lock screen: " + e.Message);
+            }
+        }
+
+        // Puts the picture where the user chose: the desktop, the lock screen or both.
+        void Show(string path)
+        {
+            string t = s.target ?? "desktop";
+            if (t != "lock") SetWallpaper(path);
+            if (t == "lock" || t == "both")
+            {
+                try { SetLockScreen(path); }
+                catch (Exception e) { Log(e.Message); if (t == "lock") throw; }
+            }
+        }
+
         void Apply(Item it, bool pushHistory = true, Action<Item> then = null)
         {
             if (it == null || busy) return;
             busy = true;
             string key = SizeFor(it);
             string url = it.Urls.ContainsKey(key) ? it.Urls[key] : it.Urls.Values.First();
-            Bg(() => { string p = Download(url); SetWallpaper(p); return p; }, p => {
+            Bg(() => { string p = Download(url); Show(p); return p; }, p => {
                 busy = false;
                 if (pushHistory && !string.IsNullOrEmpty(s.current) && s.current != it.Slug)
                 {
@@ -413,7 +456,7 @@ namespace JonSolberg.Wallpapers
                 if (!s.done.Contains(it.Slug)) s.done.Add(it.Slug);
                 if (!s.ever.Contains(it.Slug)) s.ever.Add(it.Slug);
                 Save();
-                Log("wallpaper: " + it.Slug + " (" + key + ")");
+                Log("wallpaper: " + it.Slug + " (" + key + ") on " + (s.target ?? "desktop"));
                 Build();
                 if (then != null) then(it);
             }, e => { busy = false; ShowError(e); });
@@ -787,6 +830,21 @@ namespace JonSolberg.Wallpapers
             order.DropDownItems.Add(Check("New wallpapers first", s.newFirst, v => Set(() => s.newFirst = v)));
             order.DropDownItems.Add(Check("Only favourites", s.favOnly, v => Set(() => s.favOnly = v)));
             m.Items.Add(order);
+
+            var showOn = Entry("Show it on");
+            foreach (var opt in new[] { new[] { "desktop", "Desktop" }, new[] { "lock", "Lock screen" }, new[] { "both", "Desktop and lock screen" } })
+            {
+                string tkey = opt[0];
+                showOn.DropDownItems.Add(Radio(opt[1], (s.target ?? "desktop") == tkey, () => {
+                    if ((s.target ?? "desktop") == tkey) return;
+                    Set(() => s.target = tkey);
+                    var cur = Find(s.current);
+                    if (cur != null) Apply(cur, false);    // show the current wallpaper in its new place straight away
+                }));
+            }
+            showOn.DropDownItems.Add(new ToolStripSeparator());
+            showOn.DropDownItems.Add(Entry("Lock screen: Settings › Personalization › Lock screen must be set to Picture", null, false));
+            m.Items.Add(showOn);
 
             var sz = Entry("Picture size");
             var sc = ScreenPx();
